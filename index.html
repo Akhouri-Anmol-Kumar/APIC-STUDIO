@@ -1682,7 +1682,6 @@
           <span class="filesize" id="bgStatus" style="margin-left:10px;"></span>
           <div id="bgTouch" style="display:none; margin-top:14px;">
             <p class="hint" style="margin-top:0;">Touch up: paint on the photo to bring parts back or erase them (pinch or use the zoom buttons for precision). Then pick a new background in one click.</p>
-            <p class="hint" style="margin-top:0;">Added a sticker or speech bubble as a layer? This tab only cuts the <b>photo</b>. Open <b>Layers</b>, select that layer and use <b>Remove background</b> there.</p>
             <div class="row"><label>Brush</label>
               <select id="bgBrushMode"><option value="restore">Restore (bring back)</option><option value="erase">Erase</option></select>
               <input type="range" id="bgBrushSize" min="4" max="120" value="28"><span class="val" id="bgBrushSizeVal">28</span></div>
@@ -2254,6 +2253,7 @@
   var activeTool = 'edit';
   var originalImg = null;   // pristine source
   var rotation = 0, flipH = 1, flipV = 1, straighten = 0;
+  var tgt = null, photoPark = null;   // layer targeting: tgt = the layer the Edit / Advanced / Remove BG tabs act on (null = the Photo); see "layer targeting" below
   var bgSrcCanvas = null;   // pre-removal pixels, kept so the BG touch-up brush can restore them
   var hasAlpha = false;     // true after background removal
 
@@ -2282,6 +2282,7 @@
   function removeImage(){
     if(!originalImg) return;
     toolBtns[0].click();                       // back to the Edit tool while buttons are still enabled
+    tgt = null; photoPark = null; document.body.classList.remove('ly-layer-edit');
     originalImg = null; rotation = 0; flipH = 1; flipV = 1; hasAlpha = false; bgSrcCanvas = null;
     document.getElementById('resetEdit').click();
     document.getElementById('resetAdvanced').click();
@@ -2433,6 +2434,7 @@
     try{ window.__apicPrivacyScan && window.__apicPrivacyScan(file); }catch(e){}
     var img = new Image();
     function finish(im, resized){
+      tgt = null; photoPark = null; document.body.classList.remove('ly-layer-edit');
       originalImg = im; rotation = 0; flipH = 1; flipV = 1; hasAlpha = false; bgSrcCanvas = null;
       canvas.width = im.naturalWidth; canvas.height = im.naturalHeight;
       canvas.style.display = 'block'; dropEl.classList.remove('has-alpha');
@@ -2527,8 +2529,10 @@
   });
   window.addEventListener('blur', function(){ liveDrag = false; if(liveDirty){ liveDirty = false; render(); } });
 
+  var suspendRender = false;
   function render(){
-    if(!originalImg) return;
+    if(!originalImg || suspendRender) return;
+    if(tgt){ if(!tgt.dead) renderLayerTarget(); return; }   // a layer is being edited: the photo canvas is left exactly as it is
     layersRedraw();
     var w = originalImg.naturalWidth, h = originalImg.naturalHeight;
     var rotated = (rotation % 180 !== 0);
@@ -2630,8 +2634,10 @@
   function commitHistory(){
     if(restoringHistory || !originalImg) return;
     var LY = window.__apicLayers, lyOn = !!(LY && LY.snapshot);
-    var snapshot = { src: originalImg.src, rotation: rotation, flipH: flipH, flipV: flipV, fields: captureFields() };
+    var P = tgt ? (photoPark || paramsNow()) : paramsNow();   // always the PHOTO's own settings, even while a layer is being edited
+    var snapshot = { src: originalImg.src, rotation: P.rotation, flipH: P.flipH, flipV: P.flipV, fields: P.fields };
     if(lyOn){
+      try{ syncOutTarget(); }catch(e){}
       var ls = window.__apicFlattening ? { l: [], sel: null, sig: '[]' } : LY.snapshot();
       snapshot.layers = ls; snapshot.lsig = ls.sig;
     }
@@ -2649,11 +2655,13 @@
   }
   function restoreSnapshot(snapshot){
     restoringHistory = true;
+    if(tgt){ tgt = null; photoPark = null; document.body.classList.remove('ly-layer-edit'); }   // the snapshot carries the photo's settings; the layer target is re-picked when the layers are restored
     rotation = snapshot.rotation; flipH = snapshot.flipH; flipV = snapshot.flipV;
     applyFields(snapshot.fields);
     var finish = function(){
-      try{ if(window.__apicLayers && window.__apicLayers.restore) window.__apicLayers.restore(snapshot.layers || null); }catch(e){}
       render(); syncOverlay();
+      try{ if(window.__apicLayers && window.__apicLayers.restore) window.__apicLayers.restore(snapshot.layers || null); }catch(e){}
+      layersRedraw();
       try{ if(window.__apicCompressLive) window.__apicCompressLive(); }catch(e){}
       restoringHistory = false;
       updateHistoryButtons();
@@ -2673,6 +2681,102 @@
   window.__apicCommit = commitHistory;
   window.__apicCanUndo = function(){ return histIndex > 0; };
   window.__apicCanRedo = function(){ return histIndex < history.length-1; };
+
+  /* ---------------- layer targeting ----------------
+     Like any layered photo editor: the Photo is layer 1 and is the active layer by default. When another layer is
+     selected in the Layers tab, the Edit, Advanced and Remove BG tabs act on THAT layer instead. Each layer keeps its
+     own untouched source (l.src) plus its own tab settings (l.ed); the result is rendered into l.bmp by the very same
+     render() / applyAdvancedFx() pipeline the photo uses, so every slider, curve and filter behaves identically.
+     The photo canvas is never touched while a layer is the target, and the photo's own settings are parked in photoPark. */
+  var NEUTRAL_FIELDS = null;
+  var DEAD = { dead: true };          // target for a text / locked layer: the tabs are inert instead of silently editing the photo
+  function neutralParams(){ return { rotation: 0, flipH: 1, flipV: 1, straighten: 0, fields: JSON.parse(JSON.stringify(NEUTRAL_FIELDS || captureFields())) }; }
+  function paramsNow(){ return { rotation: rotation, flipH: flipH, flipV: flipV, straighten: straighten, fields: captureFields() }; }
+  function isNeutralParams(p){
+    var n = neutralParams();
+    return (p.rotation % 360 === 0) && p.flipH === 1 && p.flipV === 1 && !p.straighten && JSON.stringify(p.fields) === JSON.stringify(n.fields);
+  }
+  function setParamsQuiet(p){
+    var rh = restoringHistory, sr = suspendRender;
+    restoringHistory = true; suspendRender = true;
+    try{
+      rotation = p.rotation; flipH = p.flipH; flipV = p.flipV;
+      applyFields(p.fields);
+      straighten = p.straighten || 0;
+      var stEl = document.getElementById('editStraighten');
+      if(stEl){ stEl.value = straighten; document.getElementById('editStraightenVal').textContent = (straighten > 0 ? '+' : '') + straighten + '°'; }
+    } finally { restoringHistory = rh; suspendRender = sr; }
+  }
+  function renderLayerTarget(){
+    var l = tgt; if(!l || l.dead || !l.src) return;
+    var S = l.src, w = S.width, h = S.height, rotated = (rotation % 180 !== 0), nw = rotated ? h : w, nh = rotated ? w : h;
+    var wk = l.work || (l.work = document.createElement('canvas'));
+    var rc = canvas, rx = ctx;
+    canvas = wk; ctx = wk.getContext('2d', { willReadFrequently: true });
+    try{
+      if(wk.width !== nw) wk.width = nw;
+      if(wk.height !== nh) wk.height = nh;
+      ctx.clearRect(0, 0, nw, nh);
+      ctx.save();
+      ctx.filter = comparing ? 'none' : currentFilterString();
+      ctx.translate(nw/2, nh/2);
+      ctx.rotate((rotation + straighten) * Math.PI/180);
+      var sk = straightenScale(nw, nh);
+      ctx.scale(flipH*sk, flipV*sk);
+      ctx.drawImage(S, -w/2, -h/2, w, h);
+      ctx.restore();
+      applyAdvancedFx();
+    } finally { canvas = rc; ctx = rx; }
+    l.bmp = wk;
+    layersRedraw();
+  }
+  // write the live tab settings back into the layer being edited (null = still at defaults, so the layer is just its source)
+  function syncOutTarget(){
+    if(!tgt || tgt.dead) return;
+    var p = paramsNow();
+    tgt.ed = isNeutralParams(p) ? null : p;
+  }
+  function setTarget(next){
+    next = next || null;
+    if(next === tgt) return;
+    if(!originalImg){ tgt = null; photoPark = null; return; }
+    if(liveDirty){ liveDirty = false; liveDrag = false; render(); }      // finish any half-resolution slider preview of the photo first
+    var out = tgt;
+    if(out && !out.dead){ syncOutTarget(); if(!out.ed){ out.bmp = out.src; out.work = null; } }
+    else if(!out){ photoPark = paramsNow(); }
+    tgt = next;
+    var p;
+    if(!tgt){ p = photoPark || neutralParams(); photoPark = null; }
+    else if(tgt.dead){ p = neutralParams(); }
+    else { p = tgt.ed || neutralParams(); }
+    comparing = false;
+    setParamsQuiet(p);
+    if(tgt && editSelecting){ editSelecting = false; cropRect = null; var tg = document.getElementById('selToggle'); if(tg) tg.textContent = 'Select area'; }
+    if(tgt && !tgt.dead){ if(tgt.ed) renderLayerTarget(); else { tgt.bmp = tgt.src; tgt.work = null; layersRedraw(); } }
+    document.body.classList.toggle('ly-layer-edit', !!tgt);
+    syncOverlay(); scheduleHist(); layersRedraw();
+  }
+  // render a layer that is NOT the current target (after undo / redo / duplicate), without disturbing the live tab settings
+  function renderOffscreen(l){
+    if(!l || !l.src) return;
+    if(!l.ed){ l.bmp = l.src; return; }
+    if(tgt === l){ renderLayerTarget(); return; }
+    var prev = tgt, live = paramsNow();
+    tgt = l; setParamsQuiet(l.ed);
+    try{ renderLayerTarget(); } finally { tgt = prev; setParamsQuiet(live); }
+  }
+  // the layer's source or settings were replaced from outside (background removal / restore): reload the tabs from it
+  function reloadTarget(l){
+    if(!l || tgt !== l) return;
+    setParamsQuiet(l.ed || neutralParams());
+    if(l.ed) renderLayerTarget(); else { l.bmp = l.src; l.work = null; layersRedraw(); }
+    scheduleHist();
+  }
+  window.__apicEngine = {
+    DEAD: DEAD,
+    setTarget: setTarget, target: function(){ return tgt; }, isPhoto: function(){ return !tgt; },
+    syncOut: syncOutTarget, renderOffscreen: renderOffscreen, reload: reloadTarget
+  };
   if(undoBtn) undoBtn.addEventListener('click', undoHistory);
   if(redoBtn) redoBtn.addEventListener('click', redoHistory);
   window.addEventListener('keydown', function(e){
@@ -2695,7 +2799,7 @@
   var mctx = maskCanvas.getContext('2d');
   var cropRect = null; // {x,y,w,h} in canvas pixel space
   var editSelecting = false, cropMoving = null, cropDrag = null, bgPainting = false, bgLast = null, viewSize = '';
-  function bgTouchReady(){ return !!(bgSrcCanvas && originalImg && bgSrcCanvas.width === canvas.width && bgSrcCanvas.height === canvas.height); }
+  function bgTouchReady(){ return !tgt && !!(bgSrcCanvas && originalImg && bgSrcCanvas.width === canvas.width && bgSrcCanvas.height === canvas.height); }
   function cropRatioNum(){ var el = document.getElementById('cropRatio'); if(!el) return 0; if(el.value === 'custom'){ var a = parseFloat(document.getElementById('cropCW').value), b = parseFloat(document.getElementById('cropCH').value); return (a > 0 && b > 0) ? Math.min(100, Math.max(0.01, a/b)) : 0; } return parseFloat(el.value); }
   function cropRatioVal(){ var r = cropRatioNum(); return (activeTool === 'edit' && selPurpose === 'crop' && r > 0) ? r : 0; }
 
@@ -2991,7 +3095,7 @@
   }
 
   function pointerDown(e){
-    if(!originalImg) return;
+    if(!originalImg || (tgt && (activeTool === 'edit' || activeTool === 'bgremove'))) return;   // a layer is being edited: canvas drags must not crop / paint the photo
     alignOverlay();
     e.preventDefault();
     if(e.touches && e.touches.length >= 2){ startGesture(e); return; }
@@ -3176,7 +3280,7 @@
     } else drawCropBox(g, k, W, H, { dim: true, grid: true });
   }
   window.__apicSel = {
-    ok: function(){ return activeTool === 'edit' && !!originalImg; },
+    ok: function(){ return activeTool === 'edit' && !!originalImg && !tgt; },
     has: function(){ return !!(cropRect && cropRect.w >= 4 && cropRect.h >= 4); },
     paint: function(g, k, W, H){ if(activeTool === 'edit' && cropRect) paintSelection(g, k, W, H); },
     label: function(){ return selPurpose === 'erase' ? 'Erase area' : selPurpose === 'hide' ? 'Apply ' + (selEl('regionMode').value === 'pixelate' ? 'pixelate' : 'blur') : 'Apply crop'; },
@@ -3378,7 +3482,7 @@
   // Edit tool: pressing on the photo with the mouse simply starts a crop box, so no extra button press is needed
   // (and a click on the photo can never fall through to the file picker).
   dropEl.addEventListener('mousedown', function(e){
-    if(!originalImg || e.button > 0 || e.target !== canvas) return;
+    if(!originalImg || tgt || e.button > 0 || e.target !== canvas) return;
     if(activeTool === 'edit' && !editSelecting){ if(window.__apicSetSel){ window.__apicSetSel(true); pointerDown(e); } return; }
     if(overlay.classList.contains('active')){ alignOverlay(); pointerDown(e); }   // the overlay had drifted off the photo
   }, true);
@@ -4408,14 +4512,15 @@
   }
   [histSecEl, curveSecEl].forEach(function(d){ if(d) d.addEventListener('toggle', function(){ if(d.open && histDirty){ histDirty = false; scheduleHist(); } }); });
   function updateHist(){
-    if(!originalImg || canvas.width < 2) return;
-    var tw = Math.min(canvas.width, 220), th = Math.max(1, Math.round(canvas.height * tw / canvas.width));
+    var hs = (tgt && tgt.bmp) ? tgt.bmp : canvas;      // histogram of the layer being edited (or of the photo)
+    if(!originalImg || hs.width < 2) return;
+    var tw = Math.min(hs.width, 220), th = Math.max(1, Math.round(hs.height * tw / hs.width));
     if(histTmp.width !== tw) histTmp.width = tw;
     if(histTmp.height !== th) histTmp.height = th;
     var tctx = histTctx || (histTctx = histTmp.getContext('2d', { willReadFrequently:true }));
     tctx.clearRect(0, 0, tw, th);
     tctx.imageSmoothingEnabled = true; tctx.imageSmoothingQuality = 'high';
-    tctx.drawImage(canvas, 0, 0, tw, th);
+    tctx.drawImage(hs, 0, 0, tw, th);
     var px = tctx.getImageData(0,0,tw,th).data;
     var R = histBuf.r, G = histBuf.g, B = histBuf.b, L = histBuf.l;
     R.fill(0); G.fill(0); B.fill(0); L.fill(0);
@@ -4486,6 +4591,8 @@
     if(presetSel) presetSel.value = '';
   }
   document.getElementById('resetAdvanced').addEventListener('click', function(){ resetAdvancedUI(); render(); commitHistory(); });
+
+  NEUTRAL_FIELDS = captureFields();     // every tab setting at its default: what a freshly selected layer starts from
 
   /* ---- looks (presets) ---- */
   function hslAll(mode, v){ var o = {}; for(var i=0;i<8;i++) o['hsl'+mode+i] = v; return o; }
@@ -4841,6 +4948,7 @@
       if(activeTool !== 'edit' && editSelecting){ editSelecting = false; cropRect = null; document.getElementById('selToggle').textContent = 'Select area'; }
       viewReset();
       syncOverlay();
+      try{ if(window.__apicLayers && window.__apicLayers.toolChanged) window.__apicLayers.toolChanged(activeTool); }catch(e){}   // Edit / Advanced / Remove BG follow the selected layer
     });
   });
 
@@ -6814,7 +6922,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   .lyr-name{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
   .lyr-ic{background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:15px; padding:4px; min-width:28px; min-height:28px; border-radius:6px;}
   .lyr-ic:hover{color:var(--green);} .lyr-ic.on{color:var(--green);}
-  .lyr-base{opacity:.75; cursor:default;}
+  .lyr-base{}
   #lyrCtl.off{display:none;}
   .lyr-empty{padding:12px; font-size:12.5px; color:var(--text-muted); text-align:center; border-bottom:1px solid var(--line);}
   #lyrTxt input[type=text]{flex:1; min-width:120px;}
@@ -6822,6 +6930,15 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   #panel-layers .quick-btn:disabled{opacity:.4; cursor:not-allowed;}
   #panel-layers .lyr-sub{font-size:11px; letter-spacing:.8px; text-transform:uppercase; color:var(--text-muted); margin:2px 0 8px; font-family:var(--mono);}
   @media (pointer:coarse){ .lyr-ic{min-width:38px; min-height:38px; font-size:17px;} .lyr-row{padding:8px 8px;} }
+  /* which layer the Edit / Advanced / Remove BG tabs are acting on */
+  .ly-target{font-size:12.5px; line-height:1.45; margin:0 0 12px; padding:7px 10px; border:1px solid color-mix(in srgb, var(--green) 45%, var(--line)); border-radius:8px; background:color-mix(in srgb, var(--green) 9%, transparent); color:var(--text);}
+  .ly-target[hidden]{display:none;}
+  .ly-target small{display:block; margin-top:2px; font-size:11.5px; color:var(--text-muted);}
+  body.ly-layer-edit #selCard, body.ly-layer-edit #bdrCard, body.ly-layer-edit #bgTouch{display:none !important;}
+  #lyBgBox{margin-top:14px;}
+  #lyBgBox .lyr-bar{display:grid; grid-template-columns:repeat(auto-fit,minmax(104px,1fr)); gap:8px; margin-bottom:12px;}
+  #lyBgBox .quick-btn:disabled{opacity:.4; cursor:not-allowed;}
+  #lyBgBox .lyr-sub{font-size:11px; letter-spacing:.8px; text-transform:uppercase; color:var(--text-muted); margin:2px 0 8px; font-family:var(--mono);}
 </style>
 <script>
 (function(){
@@ -6833,7 +6950,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   var stage = document.createElement('canvas'); stage.id = 'layerStage'; drop.insertBefore(stage, ov);
   var sx = stage.getContext('2d');
   var L = [], sel = null, open = false, uid = 1, H = [{l:[], sel:null}], hi = 0, guide = {x:false, y:false};
-  var busy = false, skipScale = false, dockSync = null;
+  var busy = false, skipScale = false, dockSync = null, toolNow = 'edit', opening = false, chips = [];
   var BLENDS = [['source-over','Normal'],['multiply','Multiply'],['screen','Screen'],['overlay','Overlay'],['soft-light','Soft light'],['hard-light','Hard light'],['darken','Darken'],['lighten','Lighten'],['color-dodge','Color dodge'],['color-burn','Color burn'],['difference','Difference'],['exclusion','Exclusion'],['hue','Hue'],['saturation','Saturation'],['color','Color'],['luminosity','Luminosity'],['lighter','Linear dodge (add)']];
   var coarse = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches);
   var BMP_CAP = coarse ? 1800 : 3600;
@@ -6849,7 +6966,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   var opts = BLENDS.map(function(b){ return '<option value="'+b[0]+'">'+b[1]+'</option>'; }).join('');
   function slider(id, lab, min, max, val, step){ return '<div class="row"><label>'+lab+'</label><input type="range" id="'+id+'" min="'+min+'" max="'+max+'" value="'+val+'"'+(step?' step="'+step+'"':'')+'><span class="val" id="'+id+'V"></span></div>'; }
   panel.innerHTML =
-    '<p class="hint" style="margin-top:0;">Stack images and text above your photo — move, scale, rotate, blend and fade each one. Drop or paste an image to add it as a layer. Everything stays on your device: layers are never uploaded or saved anywhere.</p>'+
+    '<p class="hint" style="margin-top:0;">This tab only <b>manages</b> layers: add, select, reorder, hide, lock, rename, duplicate, merge and delete. Your photo is the first layer and is selected by default. Select a layer here, then use <b>Edit</b>, <b>Advanced</b> or <b>Remove BG</b> — those tools change the selected layer. Drop or paste an image to add it as a layer. Everything stays on your device: layers are never uploaded or saved anywhere.</p>'+
     '<div class="lyr-bar"><button class="quick-btn" id="lyAddImg">＋ Image</button><button class="quick-btn" id="lyAddTxt">＋ Text</button><button class="quick-btn" id="lyAddCopy">⧉ Copy of photo</button></div>'+
     '<div id="lyrList"></div>'+
     '<div id="lyrCtl" class="off">'+
@@ -6858,18 +6975,9 @@ COSTS AT SMALL SCALE: $0 across all of the above.
       '<div id="lyrTxt" style="display:none;"><div class="row"><label>Text</label><textarea id="lyT" rows="3" maxlength="3000" placeholder="Type here. Enter adds a new line." style="flex:1; min-width:120px; resize:vertical; background:var(--bg-3); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:13px var(--sans);"></textarea></div>'+
         '<div class="row"><label>Font</label><select id="lyF"><option value="Inter, system-ui, sans-serif">Sans</option><option value="Georgia, serif">Serif</option><option value="\'Courier New\', monospace">Mono</option><option value="Impact, Haettenschweiler, sans-serif">Impact</option><option value="\'Brush Script MT\', cursive">Script</option><option value="\'Montserrat\', system-ui, sans-serif">Montserrat</option><option value="\'Playfair Display\', Georgia, serif">Playfair Display</option><option value="\'Oswald\', Impact, sans-serif">Oswald</option><option value="\'Bebas Neue\', Impact, sans-serif">Bebas Neue</option><option value="\'Pacifico\', \'Brush Script MT\', cursive">Pacifico</option><option value="\'Dancing Script\', \'Brush Script MT\', cursive">Dancing Script</option></select><input type="color" id="lyC" value="#ffffff" style="width:42px; height:30px; padding:0; border:none; background:none;"><label style="width:auto;"><input type="checkbox" id="lyBold" style="accent-color:var(--green);"> Bold</label></div>'+
         slider('lyS','Size',12,400,80)+slider('lyW','Box width',0,100,60)+'</div>'+
-      slider('lyBr','Brightness',0,200,100)+slider('lyCo','Contrast',0,200,100)+slider('lySa','Saturation',0,200,100)+slider('lyHu','Hue',-180,180,0)+slider('lyBl','Blur',0,30,0,0.5)+
-      '<div class="lyr-sub" id="lyBgSub">Remove background · this layer only</div>'+
-      '<div id="lyBgBox">'+
-        slider('lyBgTol','Tolerance',1,150,40)+
-        '<div class="row"><label>Remove</label><select id="lyBgMode"><option value="conn">Outside area only (keeps inner colours)</option><option value="all">Every pixel of that colour</option></select></div>'+
-        '<div class="row"><label>Edges</label><label style="display:flex;align-items:center;gap:6px;flex:1;"><input type="checkbox" id="lyBgFringe" checked> Clean the halo around the edge</label></div>'+
-        '<div class="lyr-bar"><button class="quick-btn" id="lyBgAuto" title="Detects the background colour from the layer\'s edges and removes it">🪄 Remove background</button><button class="quick-btn" id="lyBgPick" title="Then click the colour you want gone, right on the canvas">🎯 Pick colour</button><button class="quick-btn" id="lyBgAI" title="On-device AI cuts out the main subject">✨ AI cut-out</button><button class="quick-btn" id="lyBgRestore" title="Bring the layer\'s original pixels back" disabled>↩ Restore</button></div>'+
-        '<p class="hint" id="lyBgMsg" role="status" aria-live="polite" style="margin-top:0;">Works on the selected layer only — your photo is never touched. Stickers and speech bubbles: use 🪄 first; if a colour is left, 🎯 pick it. Photos of people or objects: ✨ AI cut-out.</p>'+
-      '</div>'+
       '<div class="lyr-sub">Align to canvas</div>'+
       '<div class="lyr-bar sm"><button class="quick-btn" id="lyAlL">⇤ Left</button><button class="quick-btn" id="lyAlC">↔ Centre</button><button class="quick-btn" id="lyAlR">⇥ Right</button><button class="quick-btn" id="lyAlT">⤒ Top</button><button class="quick-btn" id="lyAlM">↕ Middle</button><button class="quick-btn" id="lyAlB">⤓ Bottom</button></div>'+
-      '<div class="lyr-bar"><button class="quick-btn" id="lyFlipH">⇋ Flip H</button><button class="quick-btn" id="lyFlipV">⇵ Flip V</button><button class="quick-btn" id="lyRot">↻ Rotate 90°</button><button class="quick-btn" id="lyFit">Fit to canvas</button><button class="quick-btn" id="lyCenter">Centre</button><button class="quick-btn" id="lyReset">Reset layer</button><button class="quick-btn" id="lyUp">↑ Forward</button><button class="quick-btn" id="lyDown">↓ Backward</button><button class="quick-btn" id="lyDup">⧉ Duplicate</button><button class="quick-btn" id="lyMerge">Merge down</button><button class="quick-btn" id="lyDel">Delete</button></div>'+
+      '<div class="lyr-bar"><button class="quick-btn" id="lyFit">Fit to canvas</button><button class="quick-btn" id="lyCenter">Centre</button><button class="quick-btn" id="lyReset">Reset layer</button><button class="quick-btn" id="lyUp">↑ Forward</button><button class="quick-btn" id="lyDown">↓ Backward</button><button class="quick-btn" id="lyDup">⧉ Duplicate</button><button class="quick-btn" id="lyMerge">Merge down</button><button class="quick-btn" id="lyDel">Delete</button></div>'+
     '</div>'+
     '<div class="lyr-bar"><button class="quick-btn" id="lyUndo">↺ Undo layer</button><button class="quick-btn" id="lyRedo">↻ Redo layer</button><button class="quick-btn" id="lyFlat" title="Merge every visible layer into the photo">▣ Flatten into photo</button></div>'+
     '<div class="lyr-sub">Photoshop (.psd)</div>'+
@@ -6886,53 +6994,24 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   function idx(id){ for(var i=0;i<L.length;i++) if(L[i].id===id) return i; return -1; }
   function cur(){ return sel ? byId(sel) : null; }
   function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
-  var FILTER_OK = (function(){ try{ var g = mk(1,1).getContext('2d'); g.filter = 'blur(1px)'; return g.filter === 'blur(1px)'; }catch(e){ return false; } })();
-  function fxDefault(f){ return f.br===100 && f.co===100 && f.sa===100 && f.hu===0 && f.bl===0; }
-  function fxStr(l, k){
-    var f = l.fx, p = [];
-    if(f.br!==100) p.push('brightness('+f.br+'%)'); if(f.co!==100) p.push('contrast('+f.co+'%)');
-    if(f.sa!==100) p.push('saturate('+f.sa+'%)'); if(f.hu!==0) p.push('hue-rotate('+f.hu+'deg)'); if(f.bl>0) p.push('blur('+(f.bl*(k||1))+'px)');
-    return p.length ? p.join(' ') : 'none';
-  }
-  /* Safari/iOS has no canvas filters: reproduce brightness/contrast/saturate/hue/blur in JS (cached per setting). */
-  function fxBitmap(l){
-    var f = l.fx, w = l.bmp.width, h = l.bmp.height;
-    var key = [f.br, f.co, f.sa, f.hu, f.bl, f.bl>0 ? Math.round(l.s*10) : 0].join('|');
-    if(l._fb && l._fk === key && l._fs === l.bmp) return l._fb;
-    var o = mk(w, h), g = o.getContext('2d'), rad = f.bl > 0 ? f.bl/Math.max(0.02, l.s) : 0;
-    if(rad > 0.5){
-      var q = Math.max(1, rad*1.2), t = mk(w/q, h/q); t.getContext('2d').drawImage(l.bmp, 0, 0, t.width, t.height);
-      g.imageSmoothingQuality = 'high'; g.drawImage(t, 0, 0, w, h);
-    } else g.drawImage(l.bmp, 0, 0);
-    if(f.br!==100 || f.co!==100 || f.sa!==100 || f.hu!==0){
-      try{
-        var id = g.getImageData(0, 0, w, h), d = id.data, b = f.br/100, c = f.co/100, s = f.sa/100, a = f.hu*Math.PI/180, cs = Math.cos(a), sn = Math.sin(a);
-        var S = [.213+.787*s,.715-.715*s,.072-.072*s, .213-.213*s,.715+.285*s,.072-.072*s, .213-.213*s,.715-.715*s,.072+.928*s];
-        var Hm = [.213+cs*.787-sn*.213,.715-cs*.715-sn*.715,.072-cs*.072+sn*.928, .213-cs*.213+sn*.143,.715+cs*.285+sn*.140,.072-cs*.072-sn*.283, .213-cs*.213-sn*.787,.715-cs*.715+sn*.715,.072+cs*.928+sn*.072];
-        var M = []; for(var i=0;i<3;i++) for(var j=0;j<3;j++) M[i*3+j] = Hm[i*3]*S[j] + Hm[i*3+1]*S[3+j] + Hm[i*3+2]*S[6+j];
-        for(var p=0; p<d.length; p+=4){
-          var r = clamp((d[p]*b-127.5)*c+127.5, 0, 255), gg = clamp((d[p+1]*b-127.5)*c+127.5, 0, 255), bb = clamp((d[p+2]*b-127.5)*c+127.5, 0, 255);
-          d[p] = M[0]*r+M[1]*gg+M[2]*bb; d[p+1] = M[3]*r+M[4]*gg+M[5]*bb; d[p+2] = M[6]*r+M[7]*gg+M[8]*bb;
-        }
-        g.putImageData(id, 0, 0);
-      }catch(e){}
-    }
-    l._fb = o; l._fk = key; l._fs = l.bmp; return o;
-  }
   function drawLayer(c, l, noBlend, k){
-    k = k || 1; var src = l.bmp;
-    if(!FILTER_OK && !fxDefault(l.fx)) src = fxBitmap(l);
     c.save(); c.globalAlpha = l.op; c.globalCompositeOperation = noBlend ? 'source-over' : l.blend;
     c.translate(l.x, l.y); c.rotate(l.rot); c.scale(l.s*(l.fh?-1:1), l.s*(l.fv?-1:1));
-    if(FILTER_OK){ try{ c.filter = fxStr(l, k); }catch(e){} }
-    c.drawImage(src, -l.bmp.width/2, -l.bmp.height/2, l.bmp.width, l.bmp.height); c.restore();
+    c.drawImage(l.bmp, -l.bmp.width/2, -l.bmp.height/2, l.bmp.width, l.bmp.height); c.restore();
   }
-  function drawLayers(c, k){ L.forEach(function(l){ if(l.vis) drawLayer(c, l, false, k); }); }
+  function drawLayers(c, k){ L.forEach(function(l){ if(l.vis && l.bmp) drawLayer(c, l, false, k); }); }
+  /* l.src = the layer's untouched pixels · l.ed = its Edit/Advanced settings (null = none) · l.bmp = what is shown (src with ed applied) */
   function newLayer(name, type, bmp){
-    return {id:uid++, name:name, type:type, bmp:bmp, x:cv.width/2, y:cv.height/2, s:1, rot:0, fh:false, fv:false, op:1, blend:'source-over', vis:true, lock:false,
-            fx:{br:100,co:100,sa:100,hu:0,bl:0}, t:'', ts:clamp(Math.round(cv.width*0.08), 12, 400), tc:'#ffffff', tf:'Inter, system-ui, sans-serif', tb:false, tw:60};
+    return {id:uid++, name:name, type:type, bmp:bmp, src:bmp, ed:null, work:null, x:cv.width/2, y:cv.height/2, s:1, rot:0, fh:false, fv:false, op:1, blend:'source-over', vis:true, lock:false,
+            t:'', ts:clamp(Math.round(cv.width*0.08), 12, 400), tc:'#ffffff', tf:'Inter, system-ui, sans-serif', tb:false, tw:60};
   }
-  function clone(l){ return Object.assign({}, l, {fx:Object.assign({}, l.fx)}); }
+  /* A copy never shares the (mutable) render canvas: an edited layer is re-rendered from src + ed, an unedited one simply uses src. */
+  function clone(l){
+    var o = Object.assign({}, l, {ed: l.ed ? JSON.parse(JSON.stringify(l.ed)) : null, work: null});
+    o.bmp = l.ed ? null : (l.src || l.bmp);
+    if(l.ob) o.ob = {src: l.ob.src, ed: l.ob.ed ? JSON.parse(JSON.stringify(l.ob.ed)) : null};
+    return o;
+  }
   function anyVisible(){ return L.some(function(l){ return l.vis; }); }
 
   /* Lets other modules include the layers when they read the photo. */
@@ -6940,6 +7019,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
     draw: function(c, k){ if(busy || baked) return; drawLayers(c, k); },
     count: function(){ return L.length; },
     snapshot: function(){
+      try{ var E0 = window.__apicEngine; if(E0) E0.syncOut(); }catch(e){}
       var sg = JSON.stringify(L, function(k, v){ return (v && typeof v === 'object' && (v instanceof HTMLCanvasElement || (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || v instanceof ImageData)) ? undefined : v; });
       return { l: L.map(clone), sel: sel, sig: sg };
     },
@@ -6950,6 +7030,8 @@ COSTS AT SMALL SCALE: $0 across all of the above.
     btns: function(){ btns(); },
     redraw: function(){ redraw(); },
     isOpen: function(){ return open; },
+    toolChanged: function(tl){ toolChanged(tl); },
+    sync: function(){ syncTarget(); },
     openTab: function(){ if(!open && !tab.disabled) tab.click(); },
     addFile: function(f){ addFile(f); },
     shift: function(dx, dy){ if(!L.length) return; L.forEach(function(l){ l.x += dx; l.y += dy; }); H = [{l:L.map(clone), sel:sel}]; hi = 0; refresh(); }
@@ -6982,7 +7064,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
     if(dockSync){ try{ dockSync(); }catch(e){} }
     if(baked || busy) return;
     var on = L.length > 0 && cv.style.display !== 'none' && cv.width > 1;
-    stage.classList.toggle('on', on); stage.classList.toggle('live', on && open);
+    stage.classList.toggle('on', on); stage.classList.toggle('live', on && (open || pickOn));
     if(!on) return;
     place();
     if(stage.width !== cv.width) stage.width = cv.width; if(stage.height !== cv.height) stage.height = cv.height;
@@ -7045,7 +7127,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
     var pad = Math.round(fs*0.25), lh = Math.round(fs*1.2), c = mk(w + pad*2, lh*lines.length + pad*2), g = c.getContext('2d');
     g.font = font; g.fillStyle = l.tc; g.textBaseline = 'top'; g.textAlign = 'left';
     lines.forEach(function(s, i){ g.fillText(s, pad, pad + i*lh + (lh-fs)/2); });
-    l.bmp = c;
+    l.bmp = c; l.src = c;
   }
 
   /* ---------- add layers ---------- */
@@ -7114,27 +7196,33 @@ COSTS AT SMALL SCALE: $0 across all of the above.
       });
       list.appendChild(r);
     })(L[i], i);
-    if(!L.length){ var em = document.createElement('div'); em.className = 'lyr-empty'; em.textContent = 'No layers yet — tap ＋ Image or ＋ Text above to add one, then tap a layer to edit it.'; list.appendChild(em); }
-    var b = document.createElement('div'); b.className = 'lyr-row lyr-base';
+    if(!L.length){ var em = document.createElement('div'); em.className = 'lyr-empty'; em.textContent = 'Only your photo so far — tap ＋ Image or ＋ Text above to add a layer.'; list.appendChild(em); }
+    var b = document.createElement('div'); b.className = 'lyr-row lyr-base' + (sel === null ? ' sel' : '');
     var bt = mk(34, 34), bw = Math.max(1, cv.width), bh = Math.max(1, cv.height), bf = Math.min(34/bw, 34/bh);
     try{ bt.getContext('2d').drawImage(cv, (34-bw*bf)/2, (34-bh*bf)/2, bw*bf, bh*bf); }catch(e){} b.appendChild(bt);
-    var bn = document.createElement('span'); bn.className = 'lyr-name'; bn.textContent = 'Photo — use the other tabs to edit it'; b.appendChild(bn);
-    var lk = document.createElement('span'); lk.textContent = '🔒'; b.appendChild(lk); list.appendChild(b);
+    var bn = document.createElement('span'); bn.className = 'lyr-name'; bn.textContent = 'Photo'; b.appendChild(bn);
+    b.title = 'Your photo — the first layer';
+    b.addEventListener('click', function(){ sel = null; refresh(); });
+    list.appendChild(b);
   }
   function syncCtl(){
     var l = cur(), ctl = $('lyrCtl'); ctl.classList.toggle('off', !l);
-    var v = l ? {lyOp:Math.round(l.op*100), lyBr:l.fx.br, lyCo:l.fx.co, lySa:l.fx.sa, lyHu:l.fx.hu, lyBl:l.fx.bl} : {lyOp:100, lyBr:100, lyCo:100, lySa:100, lyHu:0, lyBl:0};
-    Object.keys(v).forEach(function(id){ $(id).value = v[id]; $(id+'V').textContent = v[id] + (id==='lyOp'||id==='lyBr'||id==='lyCo'||id==='lySa' ? '%' : id==='lyHu' ? '°' : id==='lyBl' ? 'px' : ''); });
+    var op = l ? Math.round(l.op*100) : 100; $('lyOp').value = op; $('lyOpV').textContent = op + '%';
     $('lyBlend').value = l ? l.blend : 'source-over';
     var tx = $('lyrTxt'); tx.style.display = (l && l.type==='text') ? '' : 'none';
     if(l && l.type==='text'){ $('lyT').value = l.t; $('lyW').value = l.tw == null ? 0 : l.tw; $('lyF').value = l.tf; $('lyC').value = l.tc; $('lyBold').checked = l.tb; $('lyS').value = l.ts; $('lySV').textContent = l.ts + 'px'; }
     $('lyMerge').disabled = !l || idx(l.id) < 1;
-    var bgOK = !!l && l.type !== 'text';
-    $('lyBgSub').style.display = $('lyBgBox').style.display = bgOK ? '' : 'none';
-    $('lyBgRestore').disabled = bgBusyL || !(l && l.ob);
-    if(!bgOK) stopPick();
   }
-  function refresh(){ renderList(); syncCtl(); btns(); redraw(); }
+  /* make sure every layer has its pixels ready (an edited layer coming back from undo / duplicate is re-rendered from src + settings) */
+  function ensure(){
+    var E = window.__apicEngine;
+    L.forEach(function(l){
+      if(l.bmp) return;
+      if(l.ed && E){ try{ E.renderOffscreen(l); }catch(err){ console.error('Layer render failed:', err); } }
+      if(!l.bmp) l.bmp = l.src;
+    });
+  }
+  function refresh(){ ensure(); renderList(); syncCtl(); btns(); syncTarget(); redraw(); }
 
   /* ---------- controls ---------- */
   function bind(id, fn){
@@ -7143,11 +7231,9 @@ COSTS AT SMALL SCALE: $0 across all of the above.
     el.addEventListener('change', function(){ var l = cur(); if(!l || l.lock) return; pushHist(); renderList(); });
     el.addEventListener('dblclick', function(){ if(el.type === 'range' && el.dataset.def !== undefined){ el.value = el.dataset.def; el.dispatchEvent(new Event('input')); el.dispatchEvent(new Event('change')); } });
   }
-  function syncVals(){ var l = cur(); if(!l) return; $('lyOpV').textContent = Math.round(l.op*100)+'%'; $('lyBrV').textContent = l.fx.br+'%'; $('lyCoV').textContent = l.fx.co+'%'; $('lySaV').textContent = l.fx.sa+'%'; $('lyHuV').textContent = l.fx.hu+'°'; $('lyBlV').textContent = l.fx.bl+'px'; if(l.type==='text'){ $('lySV').textContent = l.ts+'px'; $('lyWV').textContent = l.tw > 0 ? l.tw + '%' : 'Auto'; } }
-  [['lyOp',100],['lyBr',100],['lyCo',100],['lySa',100],['lyHu',0],['lyBl',0]].forEach(function(p){ $(p[0]).dataset.def = p[1]; });
+  function syncVals(){ var l = cur(); if(!l) return; $('lyOpV').textContent = Math.round(l.op*100)+'%'; if(l.type==='text'){ $('lySV').textContent = l.ts+'px'; $('lyWV').textContent = l.tw > 0 ? l.tw + '%' : 'Auto'; } }
+  $('lyOp').dataset.def = 100;
   bind('lyOp', function(l, e){ l.op = e.value/100; });
-  bind('lyBr', function(l, e){ l.fx.br = +e.value; }); bind('lyCo', function(l, e){ l.fx.co = +e.value; });
-  bind('lySa', function(l, e){ l.fx.sa = +e.value; }); bind('lyHu', function(l, e){ l.fx.hu = +e.value; }); bind('lyBl', function(l, e){ l.fx.bl = +e.value; });
   $('lyBlend').addEventListener('change', function(){ var l = cur(); if(!l || l.lock) return; l.blend = this.value; pushHist(); redraw(); });
   [['lyT', function(l, e){ l.t = e.value; }], ['lyF', function(l, e){ l.tf = e.value; }], ['lyC', function(l, e){ l.tc = e.value; }], ['lyS', function(l, e){ l.ts = +e.value; }], ['lyW', function(l, e){ l.tw = +e.value; }]].forEach(function(p){
     var el = $(p[0]);
@@ -7156,8 +7242,6 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   });
   $('lyBold').addEventListener('change', function(){ var l = cur(); if(!l || l.type!=='text' || l.lock) return; l.tb = this.checked; renderText(l); pushHist(); renderList(); redraw(); });
   function act(id, fn){ $(id).addEventListener('click', function(){ var l = cur(); if(!l) return; if(l.lock && id!=='lyDup'){ return; } fn(l); pushHist(); refresh(); }); }
-  act('lyFlipH', function(l){ l.fh = !l.fh; }); act('lyFlipV', function(l){ l.fv = !l.fv; });
-  act('lyRot', function(l){ l.rot += Math.PI/2; });
   act('lyFit', function(l){ var w = l.bmp.width, h = l.bmp.height, r = Math.abs(Math.sin(l.rot)), c = Math.abs(Math.cos(l.rot)); l.s = Math.min(cv.width/(w*c + h*r), cv.height/(w*r + h*c)); l.x = cv.width/2; l.y = cv.height/2; });
   act('lyCenter', function(l){ l.x = cv.width/2; l.y = cv.height/2; });
   act('lyAlL', function(l){ l.x -= bbox(l).x0; });
@@ -7166,7 +7250,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   act('lyAlT', function(l){ l.y -= bbox(l).y0; });
   act('lyAlM', function(l){ var b = bbox(l); l.y += cv.height/2 - (b.y0+b.y1)/2; });
   act('lyAlB', function(l){ l.y += cv.height - bbox(l).y1; });
-  act('lyReset', function(l){ l.rot = 0; l.fh = l.fv = false; l.s = 1; fitInto(l, 0.6); l.x = cv.width/2; l.y = cv.height/2; l.op = 1; l.blend = 'source-over'; l.fx = {br:100,co:100,sa:100,hu:0,bl:0}; });
+  act('lyReset', function(l){ l.rot = 0; l.fh = l.fv = false; l.s = 1; fitInto(l, 0.6); l.x = cv.width/2; l.y = cv.height/2; l.op = 1; l.blend = 'source-over'; });
   act('lyUp', function(l){ var i = idx(l.id); if(i < L.length-1){ L.splice(i, 1); L.splice(i+1, 0, l); } });
   act('lyDown', function(l){ var i = idx(l.id); if(i > 0){ L.splice(i, 1); L.splice(i-1, 0, l); } });
   act('lyDup', function(l){ var d = clone(l); d.id = uid++; d.name = l.name + ' copy'; d.x += 24; d.y += 24; d.lock = false; L.splice(idx(l.id)+1, 0, d); sel = d.id; });
@@ -7178,10 +7262,23 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   });
   /* ---------- remove the background of the SELECTED layer (the photo underneath is never touched) ---------- */
   var bgBusyL = false, pickOn = false;
+  function bgLayer(){ var E = window.__apicEngine, tg = E && E.target(); return (tg && !tg.dead) ? tg : null; }
+  /* flat-colour cut-out controls live in the Remove BG tab and show only while a layer is being edited */
+  (function(){
+    var host = document.getElementById('bgTouch'); if(!host || !host.parentNode) return;
+    var d = document.createElement('div'); d.id = 'lyBgBox'; d.style.display = 'none';
+    d.innerHTML = '<div class="lyr-sub">Flat-colour background · selected layer</div>'+
+      slider('lyBgTol','Tolerance',1,150,40)+
+      '<div class="row"><label>Remove</label><select id="lyBgMode"><option value="conn">Outside area only (keeps inner colours)</option><option value="all">Every pixel of that colour</option></select></div>'+
+      '<div class="row"><label>Edges</label><label style="display:flex;align-items:center;gap:6px;flex:1;"><input type="checkbox" id="lyBgFringe" checked> Clean the halo around the edge</label></div>'+
+      '<div class="lyr-bar"><button class="quick-btn" id="lyBgAuto" title="Detects the background colour from the layer\'s edges and removes it">🪄 Remove colour</button><button class="quick-btn" id="lyBgPick" title="Then click the colour you want gone, right on the canvas">🎯 Pick colour</button><button class="quick-btn" id="lyBgRestore" title="Bring the layer\'s original pixels back" disabled>↩ Restore</button></div>'+
+      '<p class="hint" id="lyBgMsg" role="status" aria-live="polite" style="margin-top:0;">The <b>Remove background</b> button above cuts out the selected layer with on-device AI. For stickers and speech bubbles with a flat colour use 🪄 first; if a colour is left, 🎯 pick it. Your photo is never touched.</p>';
+    host.parentNode.insertBefore(d, host);
+  })();
   function lyMsg(s){ var m = $('lyBgMsg'); if(m) m.textContent = s || ''; }
-  function lyBgBusy(v){ bgBusyL = v; ['lyBgAuto','lyBgPick','lyBgAI'].forEach(function(id){ $(id).disabled = v; }); var c = cur(); $('lyBgRestore').disabled = v || !(c && c.ob); }
+  function lyBgBusy(v){ bgBusyL = v; ['lyBgAuto','lyBgPick'].forEach(function(id){ $(id).disabled = v; }); var c = bgLayer(); $('lyBgRestore').disabled = v || !(c && c.ob); }
   function copyCv(src){ var c = mk(src.width, src.height); c.getContext('2d').drawImage(src, 0, 0); return c; }
-  function stopPick(){ pickOn = false; var b = $('lyBgPick'); if(b) b.classList.remove('on'); stage.style.cursor = ''; }
+  function stopPick(){ pickOn = false; var b = $('lyBgPick'); if(b) b.classList.remove('on'); stage.style.cursor = ''; redraw(); }
   /* shift the layer's centre by (ox,oy) bitmap pixels, so cropping its bitmap never moves the artwork on the canvas */
   function localOff(l, ox, oy){
     var sx = l.s*(l.fh ? -1 : 1), sy = l.s*(l.fv ? -1 : 1), c = Math.cos(l.rot), s = Math.sin(l.rot);
@@ -7261,8 +7358,11 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   function commitBg(l, out){
     var t = trimTransparent(out);
     if(!t){ lyMsg('Nothing was left — the tolerance is too high. Lower it (or tap ↩ Restore) and try again.'); return false; }
-    if(!l.ob) l.ob = l.bmp;
-    l.bmp = t.c; localOff(l, t.ox, t.oy); l.tx = (l.tx || 0) + t.ox; l.ty = (l.ty || 0) + t.oy; l._fb = null; l.v = (l.v || 0) + 1;
+    try{ var E = window.__apicEngine; if(E) E.syncOut(); }catch(e){}
+    if(!l.ob) l.ob = {src: l.src, ed: l.ed ? JSON.parse(JSON.stringify(l.ed)) : null};     // the pixels before the first cut, for ↩ Restore
+    l.src = t.c; l.bmp = t.c; l.work = null; l.ed = null;                                   // the visible result (settings included) becomes the new source
+    localOff(l, t.ox, t.oy); l.tx = (l.tx || 0) + t.ox; l.ty = (l.ty || 0) + t.oy;
+    try{ var E2 = window.__apicEngine; if(E2) E2.reload(l); }catch(e){}
     pushHist(); refresh(); return true;
   }
   function runColour(l, src, bg, seed){
@@ -7272,7 +7372,8 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   }
   function bgTask(l, fn){
     if(!l || l.type === 'text' || bgBusyL) return;
-    if(l.lock){ lyMsg('This layer is locked — unlock it first (🔒 in the list).'); return; }
+    if(l.lock){ lyMsg('This layer is locked — unlock it first (🔒 in the Layers list).'); return; }
+    try{ var E = window.__apicEngine; if(E) E.syncOut(); }catch(e){}
     lyBgBusy(true); lyMsg('Removing background…');
     setTimeout(function(){ try{ fn(); }catch(err){ console.error('Layer background removal failed:', err); lyMsg('✕ Could not process this layer.'); } lyBgBusy(false); }, 30);
   }
@@ -7280,58 +7381,78 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   $('lyBgTolV').textContent = $('lyBgTol').value;
   $('lyBgAuto').addEventListener('click', function(){
     stopPick();
-    bgTask(cur(), function(){
-      var l = cur(), src = copyCv(l.bmp), bg = borderColour(src.getContext('2d').getImageData(0, 0, src.width, src.height).data, src.width, src.height);
-      if(!bg){ lyMsg('This layer\'s edges are already transparent. Tap 🎯 Pick colour to choose what to remove, or ✨ AI cut-out.'); return; }
+    bgTask(bgLayer(), function(){
+      var l = bgLayer(); if(!l) return;
+      var src = copyCv(l.bmp), bg = borderColour(src.getContext('2d').getImageData(0, 0, src.width, src.height).data, src.width, src.height);
+      if(!bg){ lyMsg('This layer\'s edges are already transparent. Tap 🎯 Pick colour to choose what to remove, or use the Remove background button for an AI cut-out.'); return; }
       runColour(l, src, bg, -1);
     });
   });
   $('lyBgPick').addEventListener('click', function(){
-    var l = cur(); if(!l || l.type === 'text' || bgBusyL) return;
-    if(l.lock){ lyMsg('This layer is locked — unlock it first (🔒 in the list).'); return; }
+    var l = bgLayer(); if(!l || l.type === 'text' || bgBusyL) return;
+    if(l.lock){ lyMsg('This layer is locked — unlock it first (🔒 in the Layers list).'); return; }
     pickOn = !pickOn; this.classList.toggle('on', pickOn); stage.style.cursor = pickOn ? 'crosshair' : '';
-    lyMsg(pickOn ? 'Now click the colour you want removed, on the canvas. (Esc cancels.)' : '');
+    lyMsg(pickOn ? 'Now click the colour you want removed, on the canvas. (Esc cancels.)' : ''); redraw();
   });
   function pickPoint(e){
-    var l = cur(); if(!l || l.type === 'text'){ stopPick(); return; }
+    var l = bgLayer(); if(!l || l.type === 'text'){ stopPick(); return; }
     var p = pt(e), dx = p.x - l.x, dy = p.y - l.y, c = Math.cos(-l.rot), s = Math.sin(-l.rot), w = l.bmp.width, h = l.bmp.height;
     var lx = ((dx*c - dy*s)/(l.s*(l.fh ? -1 : 1)) + w/2) | 0, ly = ((dx*s + dy*c)/(l.s*(l.fv ? -1 : 1)) + h/2) | 0;
-    if(lx < 0 || ly < 0 || lx >= w || ly >= h){ lyMsg('Click on the selected layer (the one with the dashed outline).'); return; }
+    if(lx < 0 || ly < 0 || lx >= w || ly >= h){ lyMsg('Click on the layer you are editing.'); return; }
     var src = copyCv(l.bmp), px = src.getContext('2d').getImageData(lx, ly, 1, 1).data;
     if(px[3] < 16){ lyMsg('That spot is already transparent — click a coloured spot.'); return; }
     stopPick();
     bgTask(l, function(){ runColour(l, src, [px[0], px[1], px[2]], ly*w + lx); });
   }
-  var aiRun = 0, aiLive = false, aiLabel = $('lyBgAI').textContent;
-  function aiDone(){ aiLive = false; $('lyBgAI').textContent = aiLabel; lyBgBusy(false); }
-  $('lyBgAI').addEventListener('click', async function(){
-    if(aiLive){ aiRun++; aiDone(); lyMsg('Cancelled — your layer was not changed.'); return; }       // second tap = cancel (a stalled download never traps the buttons)
+  /* The Remove BG tab's own "Remove background" button: when a layer is the target it cuts that layer out (AI), never the photo. */
+  var aiRun = 0, aiLive = false;
+  function aiEnd(btn, lbl){ aiLive = false; btn.textContent = lbl; btn.removeAttribute('aria-label'); lyBgBusy(false); }
+  async function layerAI(btn){
+    var st = document.getElementById('bgStatus');
+    function say(s){ if(st) st.textContent = s || ''; }
+    if(aiLive){ aiRun++; aiEnd(btn, btn.__apicLbl || 'Remove background'); say('Cancelled — your layer was not changed.'); return; }    // second tap = cancel
     stopPick();
-    var l = cur(); if(!l || l.type === 'text' || bgBusyL) return;
-    if(l.lock){ lyMsg('This layer is locked — unlock it first (🔒 in the list).'); return; }
-    if(typeof window.__apicRemoveBgCanvas !== 'function'){ lyMsg('The AI engine is still loading — try again in a few seconds.'); return; }
-    var id = l.id, run = ++aiRun; lyBgBusy(true); aiLive = true;
-    this.disabled = false; this.textContent = '✕ Cancel';
-    lyMsg('Loading the AI model (downloaded once, then cached on your device)… tap Cancel to stop.');
+    var l = bgLayer(); if(!l || bgBusyL) return;
+    if(l.lock){ say('This layer is locked — unlock it in the Layers tab first.'); return; }
+    if(typeof window.__apicRemoveBgCanvas !== 'function'){ say('The AI engine is still loading — try again in a few seconds.'); return; }
+    try{ var E = window.__apicEngine; if(E) E.syncOut(); }catch(e){}
+    var id = l.id, run = ++aiRun, lbl = btn.textContent; btn.__apicLbl = lbl;
+    lyBgBusy(true); aiLive = true; btn.textContent = '✕ Cancel'; btn.setAttribute('aria-label', 'Cancel background removal');
+    say('Loading the AI model (downloaded once, then cached on your device)… tap Cancel to stop.');
+    var q = (document.getElementById('bgQuality') || {}).value || 'fast';
+    var tiers = q === 'bire' ? ['bire','max','fast','lite'] : q === 'max' ? ['max','fast','lite'] : q === 'fast' ? ['fast','lite'] : ['lite'];
     try{
-      var out;
-      try{ out = await window.__apicRemoveBgCanvas(copyCv(l.bmp), coarse ? 'lite' : 'fast'); }
-      catch(e1){ if(run !== aiRun || (e1 && e1.apicCancelled)) throw e1; out = await window.__apicRemoveBgCanvas(copyCv(l.bmp), 'lite'); }
+      var out = null, lastErr = null;
+      for(var i = 0; i < tiers.length && !out; i++){
+        try{ out = await window.__apicRemoveBgCanvas(copyCv(l.bmp), tiers[i]); }
+        catch(e1){ if(run !== aiRun || (e1 && e1.apicCancelled)) throw e1; lastErr = e1; }
+      }
       if(run !== aiRun) return;                                   // cancelled meanwhile: drop the result
+      if(!out) throw lastErr || new Error('AI cut-out failed.');
       var l2 = byId(id);
-      if(l2 && commitBg(l2, out)) lyMsg('✓ AI cut-out done. Ctrl+Z undoes it; ↩ Restore brings the original back.');
+      if(l2 && commitBg(l2, out)) say('✓ AI cut-out done. Ctrl+Z undoes it; ↩ Restore brings the original back.');
+      else if(l2) say('');
     }catch(err){
       if(run !== aiRun) return;
       console.error('Layer AI cut-out failed:', err);
-      lyMsg('✕ ' + ((window.__apicModelErrMsg && window.__apicModelErrMsg(err)) || (err && err.message) || 'AI cut-out failed.') + ' Your layer was not changed.');
-    }finally{ if(run === aiRun) aiDone(); }
-  });
+      say('✕ ' + ((window.__apicModelErrMsg && window.__apicModelErrMsg(err)) || (err && err.message) || 'AI cut-out failed.') + ' Your layer was not changed.');
+    }finally{ if(run === aiRun) aiEnd(btn, lbl); }
+  }
+  document.addEventListener('click', function(e){
+    var b = e.target && e.target.closest ? e.target.closest('#runBgRemove') : null; if(!b) return;
+    var E = window.__apicEngine, tg = E && E.target();
+    if(!tg) return;                                               // the Photo is the target: the normal photo cut-out runs
+    e.stopImmediatePropagation(); e.preventDefault();
+    if(tg.dead){ var st = document.getElementById('bgStatus'); if(st) st.textContent = 'Select an unlocked image layer in the Layers tab to cut it out.'; return; }
+    layerAI(b);
+  }, true);
   $('lyBgRestore').addEventListener('click', function(){
-    var l = cur(); if(!l || !l.ob || l.lock || bgBusyL) return;
-    localOff(l, -(l.tx || 0), -(l.ty || 0)); l.bmp = l.ob; l.ob = null; l.tx = 0; l.ty = 0; l._fb = null; l.v = (l.v || 0) + 1;
+    var l = bgLayer(); if(!l || !l.ob || l.lock || bgBusyL) return;
+    localOff(l, -(l.tx || 0), -(l.ty || 0)); l.src = l.ob.src; l.ed = l.ob.ed; l.ob = null; l.tx = 0; l.ty = 0; l.work = null; l.bmp = l.ed ? null : l.src;
+    try{ var E = window.__apicEngine; if(E) E.reload(l); }catch(e){}
     pushHist(); refresh(); lyMsg('Original layer restored.');
   });
-  window.addEventListener('keydown', function(e){ if(open && pickOn && e.key === 'Escape'){ e.stopImmediatePropagation(); stopPick(); lyMsg(''); } }, true);
+  window.addEventListener('keydown', function(e){ if(pickOn && e.key === 'Escape'){ e.stopImmediatePropagation(); stopPick(); lyMsg(''); } }, true);
 
   $('lyUndo').addEventListener('click', function(){ if(window.__apicUndo) window.__apicUndo(); });
   $('lyRedo').addEventListener('click', function(){ if(window.__apicRedo) window.__apicRedo(); });
@@ -7370,7 +7491,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
     try{ return l.bmp.getContext('2d').getImageData(lx|0, ly|0, 1, 1).data[3] > 12; }catch(e){ return true; }
   }
   stage.addEventListener('pointerdown', function(e){
-    if(!open || e.button > 0) return; e.preventDefault();
+    if(!(open || pickOn) || e.button > 0) return; e.preventDefault();
     if(pickOn){ pickPoint(e); return; }
     var p = pt(e); ptrs[e.pointerId] = p;
     try{ stage.setPointerCapture(e.pointerId); }catch(x){}
@@ -7460,6 +7581,48 @@ COSTS AT SMALL SCALE: $0 across all of the above.
     }
   }, true);
 
+  /* ---------- which layer do Edit / Advanced / Remove BG act on? ---------- */
+  var TARGET_TOOLS = {edit:1, advanced:1, bgremove:1};
+  ['panel-edit','panel-advanced','panel-bgremove'].forEach(function(pid){
+    var p = document.getElementById(pid); if(!p) return;
+    var d = document.createElement('div'); d.className = 'ly-target'; d.hidden = true; d.dataset.p = pid; p.insertBefore(d, p.firstChild); chips.push(d);
+  });
+  function wantTarget(){
+    var E = window.__apicEngine; if(!E) return null;
+    if(open || opening || !TARGET_TOOLS[toolNow]) return null;        // the Layers tab itself, and every other tool, work on the photo / whole picture
+    var l = cur(); if(!l) return null;                                // no layer selected = the Photo
+    return (l.type === 'text' || l.lock) ? E.DEAD : l;
+  }
+  function paintChip(){
+    var show = L.length > 0 && !!TARGET_TOOLS[toolNow] && !open && !opening;
+    var l = cur(), msg = '', sub = '';
+    if(show){
+      if(!l){ msg = 'Editing: Photo'; }
+      else if(l.type === 'text'){ msg = '“' + l.name + '” is a text layer'; sub = 'Change its text, font and colour in the Layers tab.'; }
+      else if(l.lock){ msg = 'Layer “' + l.name + '” is locked'; sub = 'Unlock it in the Layers tab to edit it.'; }
+      else { msg = 'Editing layer: ' + l.name; sub = toolNow === 'edit' ? 'Crop, blur / erase area and border apply to the whole photo — select the Photo layer to use them.' : ''; }
+    }
+    chips.forEach(function(c){
+      c.hidden = !show; if(!show) return; c.textContent = '';
+      var b = document.createElement('b'); b.textContent = msg; c.appendChild(b);
+      if(sub && (c.dataset.p === 'panel-edit' || !/^Crop/.test(sub))){ var s = document.createElement('small'); s.textContent = sub; c.appendChild(s); }
+    });
+    var bl = bgLayer(), box = $('lyBgBox'); if(box) box.style.display = bl ? '' : 'none';
+    var rs = $('lyBgRestore'); if(rs) rs.disabled = bgBusyL || !(bl && bl.ob);
+    if(!bl && pickOn) stopPick();
+  }
+  function syncTarget(){
+    var E = window.__apicEngine;
+    if(E){
+      var w = wantTarget();
+      if(w !== E.target()){ try{ E.setTarget(w); }catch(err){ console.error('Layer targeting failed:', err); } }
+    }
+    paintChip();
+  }
+  function toolChanged(tl){ toolNow = tl; syncTarget(); }
+  document.addEventListener('apic:committed', function(){ if(open) renderList(); });
+  document.addEventListener('apic:loaded', function(){ syncTarget(); });
+
   /* ---------- open / close the Layers tab ---------- */
   function setOpen(v){
     open = v; panel.classList.toggle('show', v); tab.classList.toggle('active', v);
@@ -7469,7 +7632,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   }
   tab.addEventListener('click', function(){
     if(tab.disabled) return;
-    t0.click();                       // park APIC on the Edit tool so crop/brush overlays are off
+    opening = true; try{ t0.click(); } finally { opening = false; }     // park APIC on the Edit tool so crop/brush overlays are off
     t0.classList.remove('active'); setOpen(true);
   });
   Array.prototype.forEach.call(bench.querySelectorAll('.tool-btn'), function(b){
@@ -7487,6 +7650,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   document.addEventListener('click', function(e){
     var b = e.target && e.target.closest ? e.target.closest('[data-flip]') : null;
     if(!b || !L.length || !(lw > 1 && lh > 1)) return;
+    if(window.__apicEngine && !window.__apicEngine.isPhoto()) return;     // a layer is being edited: its own rotate / flip, nothing else moves
     var t = b.dataset.flip, r = (typeof window.__apicXform === 'function') ? window.__apicXform().r : 0;
     var q = (((r % 360) + 360) % 360) % 180 === 90, op;
     if(t === 'rotate') op = 'cw'; else if(t === 'h') op = q ? 'fy' : 'fx'; else if(t === 'v') op = q ? 'fx' : 'fy'; else return;
@@ -7531,7 +7695,7 @@ COSTS AT SMALL SCALE: $0 across all of the above.
   function say(t){ if(psdMsg) psdMsg.textContent = t || PSD_NOTE; }
   function pause(){ return new Promise(function(r){ setTimeout(r, 25); }); }
   function rasterize(l){
-    var pad = l.fx.bl > 0 ? Math.ceil(l.fx.bl*3) : 0, b = bbox(l);
+    var pad = 0, b = bbox(l);
     var x0 = Math.floor(b.x0)-pad, y0 = Math.floor(b.y0)-pad, x1 = Math.ceil(b.x1)+pad, y1 = Math.ceil(b.y1)+pad;
     if((x1-x0)*(y1-y0) > 90e6){ x0 = Math.max(x0, 0); y0 = Math.max(y0, 0); x1 = Math.min(x1, cv.width); y1 = Math.min(y1, cv.height); }
     var w = Math.max(1, x1-x0), h = Math.max(1, y1-y0), c = mk(w, h), g = c.getContext('2d');
