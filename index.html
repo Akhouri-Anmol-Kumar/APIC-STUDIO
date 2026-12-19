@@ -5620,12 +5620,31 @@
       '#apicEx .exchk input{accent-color:var(--green); width:16px; height:16px;}' +
       '#apicEx #exInfo{display:block; font:600 12.5px var(--mono); line-height:1.5; margin:4px 0 14px; padding:10px 12px; border-radius:8px; background:var(--bg-3); border-left:3px solid var(--green);}' +
       '#apicEx .exbtns{display:flex; gap:8px;}' +
-      '#apicEx .exbtns .btn{flex:1; justify-content:center;}';
+      '#apicEx .exbtns .btn{flex:1; justify-content:center; gap:7px;}' +
+      '#apicEx .exhead{display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px;}' +
+      '#apicEx .exhead h3{margin:0;}' +
+      '#apicEx .exx{width:34px; height:34px; flex:none; padding:0; display:grid; place-items:center; border-radius:50%; border:1px solid var(--line); background:var(--bg-3); color:var(--text-muted); cursor:pointer; transition:transform .38s var(--ease-spring), background .2s ease, color .2s ease, border-color .2s ease, box-shadow .2s ease;}' +
+      '#apicEx .exx svg{width:14px; height:14px; display:block; overflow:visible;}' +
+      '#apicEx .exx line{stroke:currentColor; stroke-width:2.2; stroke-linecap:round; stroke-dasharray:20; stroke-dashoffset:0;}' +
+      '#apicEx .exx:hover{transform:rotate(90deg); color:#fff; background:rgba(255,85,105,0.18); border-color:rgba(255,95,115,0.6); box-shadow:0 0 0 4px rgba(255,95,115,0.08);}' +
+      '#apicEx .exx:active{transform:rotate(90deg) scale(.85);}' +
+      '#apicEx .exx:focus-visible{outline:2px solid var(--green); outline-offset:2px;}' +
+      '#apicEx.show .exx{animation:exxIn .55s var(--ease-spring) backwards .08s;}' +
+      '#apicEx.show .exx line{animation:exxDraw .45s var(--ease-out) backwards .22s;}' +
+      '#apicEx.show .exx line + line{animation-delay:.34s;}' +
+      '@keyframes exxIn{from{opacity:0; transform:rotate(-180deg) scale(.2);} to{opacity:1; transform:none;}}' +
+      '@keyframes exxDraw{from{stroke-dashoffset:20;} to{stroke-dashoffset:0;}}' +
+      '#apicEx #exCopy svg{width:16px; height:16px; flex:none;}' +
+      '#apicEx #exCopy.ok{border-color:var(--green); color:var(--green); background:rgba(57,255,157,0.08);}' +
+      '#apicEx #exCopy:disabled{cursor:default;}' +
+      '#apicExToast{position:fixed; left:50%; bottom:28px; z-index:10000; transform:translate(-50%,18px); opacity:0; pointer-events:none; background:var(--bg-2); color:var(--text); border:1px solid var(--green); border-radius:999px; padding:10px 18px; font:600 13px var(--sans); box-shadow:var(--shadow-lift); transition:opacity .25s ease, transform .35s var(--ease-spring); max-width:calc(100vw - 32px); text-align:center;}' +
+      '#apicExToast.show{opacity:1; transform:translate(-50%,0);}' +
+      '@media (prefers-reduced-motion:reduce){#apicEx .exx, #apicEx .exx *{animation:none !important; transition:none !important;}}';
     document.head.appendChild(css);
     exEl = document.createElement('div'); exEl.id = 'apicEx';
     exEl.innerHTML =
       '<div class="mk" role="dialog" aria-modal="true" aria-label="Export">' +
-      '<h3>Export</h3>' +
+      '<div class="exhead"><h3>Export</h3><button type="button" class="exx" id="exX" aria-label="Close" title="Close"><svg viewBox="0 0 14 14" aria-hidden="true"><line x1="2" y1="2" x2="12" y2="12"/><line x1="12" y1="2" x2="2" y2="12"/></svg></button></div>' +
       '<div class="row"><label>Format</label><select id="exFmt">' +
         '<option value="png">PNG — lossless, transparency</option><option value="jpeg">JPEG — small, no transparency</option>' +
         '<option value="webp">WebP — small + transparency</option>' + (AVIF_OK ? '<option value="avif">AVIF — smallest, modern browsers</option>' : '') +
@@ -5636,7 +5655,7 @@
       '<div class="row" id="exDRow"><label>Size px</label><input type="number" id="exW" min="1"><span class="filesize">×</span><input type="number" id="exH" min="1"><label class="exchk"><input type="checkbox" id="exLock" checked> keep ratio</label></div>' +
       '<div class="row" id="exPRow"><label>Pages</label><button type="button" class="btn btn-ghost btn-sm" id="exPAdd">Add more images…</button><button type="button" class="btn btn-ghost btn-sm" id="exPClr" style="display:none;">Clear</button><span class="filesize" id="exPList">just this image</span><input type="file" id="exPFile" accept="image/*,.heic,.heif" multiple style="display:none;"></div>' +
       '<span id="exInfo">…</span>' +
-      '<div class="exbtns"><button type="button" class="btn btn-ghost" id="exNo">Cancel</button><button type="button" class="btn btn-gold" id="exGo">Download</button></div>' +
+      '<div class="exbtns"><button type="button" class="btn btn-ghost" id="exCopy" title="Copy the edited image, then paste it anywhere"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><span>Copy to clipboard</span></button><button type="button" class="btn btn-gold" id="exGo">Download</button></div>' +
       '</div>';
     document.body.appendChild(exEl);
     var $e = function(i){ return document.getElementById(i); };
@@ -5654,10 +5673,43 @@
     });
     $e('exPClr').addEventListener('click', function(){ exPdfExtras = []; exPdfList(); exSchedule(); });
     function done(v){ exEl.classList.remove('show'); exTok++; if(exResolve){ var r = exResolve; exResolve = null; r(v); } }
-    $e('exNo').addEventListener('click', function(){ done(null); });
+    $e('exX').addEventListener('click', function(){ done(null); });
+    $e('exCopy').addEventListener('click', async function(){
+      if(exCopyBusy) return;
+      if(SIGNIN_REQUIRED && Date.now() - __verifiedAt > DL_WINDOW) return;   // same guard as download()
+      var btn = this, lab = btn.querySelector('span');
+      if(!(navigator.clipboard && navigator.clipboard.write && window.ClipboardItem)){
+        $e('exInfo').textContent = 'Copying images is not supported in this browser (or this page is not on HTTPS). Use Download instead.';
+        return;
+      }
+      exCopyBusy = true; btn.disabled = true; lab.textContent = 'Copying…';
+      try{
+        var st = exRead(); st.fmt = 'png'; st.target = false;     // browsers only accept PNG on the clipboard
+        var blobP = encodeFor(st).then(function(r){ return r.blob; });
+        try{ await navigator.clipboard.write([new ClipboardItem({'image/png': blobP})]); }
+        catch(e1){ if(e1 && e1.name === 'NotAllowedError') throw e1; var b = await blobP; await navigator.clipboard.write([new ClipboardItem({'image/png': b})]); }
+        btn.classList.add('ok'); lab.textContent = 'Copied \u2713';
+        exToast('Copied to clipboard \u2014 paste it anywhere (Ctrl+V / \u2318V)');
+        setTimeout(function(){ done(null); exCopyReset(); }, 750);
+      }catch(err){
+        console.error(err);
+        lab.textContent = 'Copy failed';
+        setTimeout(exCopyReset, 1800);
+      }
+    });
     exEl.addEventListener('mousedown', function(e){ if(e.target === exEl) done(null); });
     document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && exEl.classList.contains('show')) done(null); });
     $e('exGo').addEventListener('click', function(){ done(exRead()); });
+  }
+  var exCopyBusy = false, exToastEl = null, exToastT = 0;
+  function exCopyReset(){
+    var b = document.getElementById('exCopy'); if(!b) return;
+    b.disabled = false; b.classList.remove('ok'); b.querySelector('span').textContent = 'Copy to clipboard'; exCopyBusy = false;
+  }
+  function exToast(msg){
+    if(!exToastEl){ exToastEl = document.createElement('div'); exToastEl.id = 'apicExToast'; exToastEl.setAttribute('role', 'status'); document.body.appendChild(exToastEl); }
+    exToastEl.textContent = msg; void exToastEl.offsetWidth; exToastEl.classList.add('show');
+    clearTimeout(exToastT); exToastT = setTimeout(function(){ exToastEl.classList.remove('show'); }, 2600);
   }
   function exPdfList(){
     var n = exPdfExtras.length;
@@ -5705,7 +5757,7 @@
     $e('exQ').value = Math.round(d.q*100); $e('exQVal').textContent = Math.round(d.q*100) + '%';
     $e('exTOn').checked = !!d.target; $e('exTKB').value = d.targetKB;
     $e('exW').value = canvas.width; $e('exH').value = canvas.height; $e('exLock').checked = true;
-    exPdfExtras = []; exPdfList(); exShowRows();
+    exPdfExtras = []; exPdfList(); exShowRows(); exCopyReset();
     exEl.classList.add('show');
     exSchedule();
     return new Promise(function(r){ exResolve = r; });
