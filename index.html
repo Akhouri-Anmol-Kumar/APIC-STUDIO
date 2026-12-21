@@ -606,6 +606,76 @@
     return out;
   };
 
+
+  /* Silent background model download. It only fills the same 'apic-models-v1' cache the tools already read. */
+  (function(){
+    var CACHE = 'apic-models-v1', queue = [], cur = null, holds = 0, on = false, onDone = null;
+    async function has(url){ try{ return !!(await (await caches.open(CACHE)).match(url)); }catch(e){ return false; } }
+    async function run(job){
+      var timer, ctl = job.ctl = new AbortController();
+      function arm(){ clearTimeout(timer); timer = setTimeout(function(){ ctl.abort(); }, 40000); }
+      try{
+        if(await has(job.url)) return null;
+        arm();
+        var res = await fetch(job.url, { signal: ctl.signal, priority: 'low' });
+        if(!res.ok || !res.body) return null;
+        var total = parseInt(res.headers.get('content-length') || '0', 10) || job.bytes, got = 0, parts = [], rd = res.body.getReader();
+        for(;;){
+          var ch = await rd.read(); if(ch.done) break; arm();
+          parts.push(ch.value); got += ch.value.length; job.pc = Math.min(99, Math.round(got/total*100));
+          if(job.sub) job.sub(job.pc);
+        }
+        var blob = new Blob(parts);
+        try{ await (await caches.open(CACHE)).put(job.url, new Response(blob, { headers: { 'content-type': 'application/octet-stream' } })); }
+        catch(e){ queue = []; }   // storage full or blocked: stop quietly
+        return blob;
+      }catch(e){ return null; }
+      finally{ clearTimeout(timer); }
+    }
+    function pump(){
+      if(!on || cur || holds || !queue.length || navigator.onLine === false) return;
+      var job = cur = queue.shift();
+      job.done = run(job).then(function(blob){
+        cur = null;
+        if(job.yielded){ job.yielded = false; job.pc = 0; queue.unshift(job); }
+        else if(onDone) onDone(job.tag);
+        pump(); return blob;
+      });
+    }
+    var direct = window.__apicFetchModel;
+    window.__apicFetchModel = async function(url, estBytes, onProgress){
+      holds++;
+      try{
+        queue = queue.filter(function(j){ return j.url !== url; });
+        var job = cur;
+        if(job && job.url === url){
+          // Already on its way: continue that same download and show its real progress.
+          var ui = window.__apicModelUI, big = estBytes >= 8e6, stop = false;
+          var show = function(pc){ if(big) ui.update(pc); if(onProgress) onProgress(pc); };
+          if(big) ui.show(Math.round(estBytes/1e6) + ' MB', function(){ stop = true; job.ctl.abort(); });
+          job.sub = show; show(job.pc || 0);
+          var blob = await job.done;
+          if(big) ui.hide();
+          if(stop){ var ce = new Error('Download cancelled'); ce.apicCancelled = true; throw ce; }
+          if(blob){ if(onProgress) onProgress(100); return await blob.arrayBuffer(); }
+        } else if(job && (job.pc || 0) < 80 && !(await has(url))){
+          job.yielded = true; job.ctl.abort();   // the user's model gets the whole connection
+        }
+        return await direct(url, estBytes, onProgress);
+      } finally { holds--; pump(); }
+    };
+    window.addEventListener('online', pump);
+    window.__apicPre = {
+      has: has,
+      start: async function(list, done){
+        if(!window.caches || !window.AbortController) return;
+        try{ var q = await navigator.storage.estimate(); if(q.quota - q.usage < 300e6) return; }catch(e){}
+        queue = list; onDone = done; on = true; pump();
+      },
+      prefer: function(tag){ queue.sort(function(a, b){ return (b.tag === tag) - (a.tag === tag); }); }
+    };
+  })();
+
   // Remove Background models. "max"/"fast" = IS-Net (DIS, Apache-2.0, 1024px);
   // "lite" = U2-Net-P (Apache-2.0, 320px, ~4.6 MB) — tiny memory footprint for phones.
   window.__BG_MODELS = {
@@ -4312,6 +4382,50 @@
     } catch(e){}
   };
 
+  // Background download + warm-up of each tool's default model.
+  (function(){
+    if(!window.__apicPre) return;
+    var dt = deviceTier(), pc = dt === 'desktop', M = window.__BG_MODELS;
+    var HF = 'https://huggingface.co/', SAM = HF + 'Xenova/slimsam-77-uniform/resolve/main/onnx/', UP = HF + 'jonathanst29/tinier-upscale-models/resolve/main/';
+    function item(tag, url, mb){ return { tag: tag, url: url, bytes: mb*1e6 }; }
+    var bg = M[pc ? 'fast' : 'lite'];
+    var list = [
+      item('bgremove', bg.url, bg.mb),
+      item('objremove', HF + 'andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx', 28),
+      item('ai', UP + (pc ? 'realesrgan-x4plus.onnx' : 'realesr-general-x4v3.onnx'), pc ? 64 : 5),
+      item('aiselect', SAM + (pc ? 'vision_encoder.onnx' : 'vision_encoder_quantized.onnx'), pc ? 23.3 : 8.9),
+      item('aiselect', SAM + 'prompt_encoder_mask_decoder_quantized.onnx', 4.9)
+    ];
+    // Data Saver / 2G / 3G: light models only (10 MB or less).
+    var c = navigator.connection;
+    if(c && (c.saveData || /2g|3g/.test(c.effectiveType || ''))) list = list.filter(function(j){ return j.bytes <= 10e6; });
+
+    async function warm(tool){
+      if(dt === 'low') return;   // very low-memory phones: never hold models in RAM early
+      try{
+        if(tool === 'bgremove'){
+          var q = document.getElementById('bgQuality').value, m = M[q];
+          if(m && !m.gpu && window.Worker && await window.__apicPre.has(m.url)) await bgLoadSession(q);
+        } else if(tool === 'objremove') window.prewarmInpaint();
+        else if(tool === 'ai' && window.__apicWarmUp) await window.__apicWarmUp();
+        else if(tool === 'aiselect' && window.__apicWarmAI) await window.__apicWarmAI();
+      }catch(e){}
+    }
+    window.__apicWarm = warm;
+    // PCs with enough memory get all tools ready in advance; phones only the tool that is opened.
+    var roomy = pc && !(navigator.deviceMemory < 8);
+    document.querySelectorAll('.tool-btn[data-tool]').forEach(function(b){
+      b.addEventListener('click', function(){ window.__apicPre.prefer(b.dataset.tool); warm(b.dataset.tool); });
+    });
+    function begin(){
+      setTimeout(async function(){
+        if(roomy) for(var t of ['bgremove', 'objremove', 'ai', 'aiselect']) await warm(t);
+        window.__apicPre.start(list, function(tag){ if(roomy) warm(tag); });
+      }, 3000);
+    }
+    if(document.readyState === 'complete') begin(); else window.addEventListener('load', begin);
+  })();
+
   // Ultra (LaMa) is a ~208MB model: offer it only on desktop-class devices; phones keep MI-GAN.
   (function(){
     var q = document.getElementById('orQuality'); if(!q) return;
@@ -6327,7 +6441,15 @@
   }
 
   // Load a model into the worker (preferred) or the main thread.
-  async function bgLoadSession(tier, onProgress){
+  var bgLoading = {};
+  function bgLoadSession(tier, onProgress){
+    if(!bgLoading[tier]){
+      var p = bgLoading[tier] = bgLoadSessionNow(tier, onProgress);
+      var clear = function(){ delete bgLoading[tier]; }; p.then(clear, clear);
+    }
+    return bgLoading[tier];
+  }
+  async function bgLoadSessionNow(tier, onProgress){
     var buf = null;
     if(window.__BG_MODELS[tier].gpu){
       // BiRefNet: worker-only (a 1 GB model must never block or crash the page's main thread).
@@ -6754,15 +6876,28 @@
         msg.id = ++upSeq; upCb[msg.id] = { res: res, rej: rej }; upW.postMessage(msg, tr || []);
       });
     }
+    var upChain = Promise.resolve();
+    function upLoad(key, onProgress){
+      var p = upChain.then(async function(){
+        if(upKey === key) return;
+        var buf = await window.__apicFetchModel(UPM[key].url, UPM[key].mb*1e6, onProgress);
+        var r0 = await upCall({ type: 'load', buf: buf }, [buf]); upKey = key; upEp = r0.ep;
+      });
+      upChain = p.catch(function(){}); return p;
+    }
+    var upWarmed = false;
+    window.__apicWarmUp = async function(){
+      var key = byId('aiUpQ').value;
+      if(upWarmed || upKey || !window.Worker || !(await window.__apicPre.has(UPM[key].url))) return;
+      upWarmed = true; upLoad(key).catch(function(){});
+    };
     guard(byId('aiUp'), async function(){
       var scale = parseInt(byId('aiScale').value, 10), key = byId('aiUpQ').value, W = canvas.width, H = canvas.height, ow = W*scale, oh = H*scale;
       var capPx = MOB ? 8e6 : 24e6;
       if(ow*oh > capPx){ say(aiSt, '✕ Result would be ' + ow + '×' + oh + ' (' + (ow*oh/1e6).toFixed(0) + ' MP) — too large for this device. Pick 2× or crop first. Your image was not changed.'); return; }
       if(upKey !== key){
         say(aiSt, 'Loading AI model (' + UPM[key].mb + ' MB, cached after first time)…', true);
-        var buf = await window.__apicFetchModel(UPM[key].url, UPM[key].mb*1e6, function(p){ say(aiSt, 'Downloading AI model ' + p + '%…', true); });
-        say(aiSt, 'Starting AI engine…', true);
-        var r0 = await upCall({ type: 'load', buf: buf }, [buf]); upKey = key; upEp = r0.ep;
+        await upLoad(key, function(p){ say(aiSt, 'Downloading AI model ' + p + '%…', true); });
       }
       var T = upEp === 'webgpu' ? 192 : 96, PAD = 12, src = ctx.getImageData(0,0,W,H).data;
       var O = document.createElement('canvas'); O.width = ow; O.height = oh; var octx = O.getContext('2d');
@@ -14480,12 +14615,30 @@ function init(){
   }
 
   /* ---------------- prepare (download + load + encode) ---------------- */
+  window.__apicWarmAI = function(){
+    if(!S.initP && !S.ready && !S.loading && tier() !== 'low' && window.Worker){
+      S.initP = (async function(){
+        try{
+          var P = modelPlan();
+          if(!(await window.__apicPre.has(P.enc.url)) || !(await window.__apicPre.has(P.dec.url))) return;
+          var e = await window.__apicFetchModel(P.enc.url, P.enc.mb), d = await window.__apicFetchModel(P.dec.url, P.dec.mb);
+          await call({ t: 'init', base: ORT_BASE, enc: e, dec: d }, [e, d]); S.ready = true;
+        }catch(x){ killWorker(); }
+      })().then(function(){ S.initP = null; });
+    }
+    return S.initP;
+  };
   async function prepare(){
     if(S.loading || S.encoding || !hasPhoto()) return false;
     if(layersOn()){ say('Flatten your layers into the photo first (Layers → Flatten), then use AI Select.'); return false; }
     if(typeof window.__apicFetchModel !== 'function'){ say('✕ The model loader is unavailable. Reload the page.'); return false; }
     var tok = ++S.prep;
     try{
+      if(S.initP){
+        S.loading = true; refreshUI(); say('Starting the on-device AI engine…', true);
+        await S.initP; S.loading = false;
+        if(tok !== S.prep || !S.open){ refreshUI(); return false; }
+      }
       if(!S.ready){
         S.loading = true; refreshUI();
         if(!window.ort && !(window.Worker && window.Blob)){ throw new Error('This browser cannot run the on-device AI engine.'); }
@@ -14764,7 +14917,7 @@ function init(){
   /* ---------------- open / close / editor sync ---------------- */
   function setOpen(v){
     if(v === S.open) return;
-    S.open = v; panel.classList.toggle('show', v); tab.classList.toggle('active', v); ov.classList.toggle('on', v);
+    S.open = v; if(v && window.__apicWarm){ window.__apicPre.prefer('aiselect'); window.__apicWarm('aiselect'); } panel.classList.toggle('show', v); tab.classList.toggle('active', v); ov.classList.toggle('on', v);
     if(v){
       Array.prototype.forEach.call(document.querySelectorAll('.bench-panel'), function(x){ if(x !== panel) x.classList.remove('show'); });
       toolTitle.textContent = 'ai-select.exe'; align(); sizeOv(); if(!raf) raf = requestAnimationFrame(loop);
