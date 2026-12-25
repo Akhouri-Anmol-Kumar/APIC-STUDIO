@@ -14946,5 +14946,29 @@ function init(){
 })();
 </script>
 
+<style id="apic-cxo-fixes">
+html[data-theme="light"]{--bg:#f4f8fe;--bg-2:#ffffff;--bg-3:#e8f0fb;--grid-line:rgba(20,60,120,.05);--line:rgba(20,55,105,.26);--text:#0a1424;--text-muted:#3b475c;--shadow:0 12px 32px -18px rgba(20,50,100,.25);}
+html[data-theme="light"] body{background:var(--bg);}
+html[data-theme="light"] .grain,html[data-theme="light"] .studio::before{display:none;}
+html[data-theme="light"] header.top{background:#fff;backdrop-filter:none;-webkit-backdrop-filter:none;}
+html[data-theme="light"] .studio{background:#fff;backdrop-filter:none;-webkit-backdrop-filter:none;border-color:var(--line);box-shadow:var(--shadow);}
+html[data-theme="light"] .tool-btn:disabled{opacity:.7;color:var(--text-muted);}
+html[data-theme="light"] a[href="#"]:not(.brand),html[data-theme="light"] .cookie a,html[data-theme="light"] [class*="cookie"] a{color:#0b5cad;}
+html[data-theme="light"] #dsApp .ds-tab.on{color:#006b3c;border-bottom-color:#006b3c;font-weight:700;}
+
+/* text under the image: larger, with breathing room */
+.drop p{font-size:15px;line-height:1.7;padding:0 18px;}
+.hint{font-size:13px;line-height:1.6;padding:2px;}
+#apicLooks .lk span{white-space:normal;font-size:12px;margin-top:7px;line-height:1.4;}
+#apicLooks .lk-actions{margin-top:6px;}
+.bench-tools .tool-btn{font-size:12px;}
+html[data-theme="light"] a[data-legal]{color:#0b5cad!important;text-decoration:underline;}
+
+/* Design Studio side tabs: wrap onto a second row on desktop instead of being cut off */
+@media (min-width:900px){
+  #dsApp .ds-tabs{flex-wrap:wrap;overflow:visible;-webkit-mask-image:none;mask-image:none;}
+  #dsApp .ds-tab{flex:1 0 auto;}
+}
+</style>
 </body>
 </html>
